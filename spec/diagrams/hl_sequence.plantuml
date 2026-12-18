@@ -1,0 +1,253 @@
+@startuml hl_sequence
+
+title
+  AVCNS
+end title
+
+'- #LightBlue: new
+'- #LightGreen: reuse from DPMDP
+
+participant "embedYourself\n" as embed
+participant "p1Stream\nNotification" as p1Stream #LightBlue
+participant "p1Load\nParameters" as p1LoadParams #LightGreen
+participant "p2Resolve\nEsAddress" as p2ResolveAddress #LightGreen
+participant "p1InitKafka\n" as p1InitKafka #LightGreen
+participant "p1List\nUpdatedCcs" as p1ListUpdatedCcs #LightGreen
+
+participant "p1ProcessDevice\nAvcn" as p1ProcessDev #LightBlue
+
+' DAS KANN AUCH BEI ANDEREN NONPM-APPS wiederverwendet werden
+participant "p1LoadRawCc\nNonPm" as p1LoadRawNP #LightBlue
+database "MWDI ES" as mwdi
+participant "p1ReduceData\n" as p1ReduceData #LightGreen
+
+' HAT EIGENES FORMAT, DAHER AUCH EIGENE AVCN Funktion, statt nonPM
+participant "p1CreateAvcnResult\n" as p1CreateResult #LightBlue
+participant "p1ReadStore\n" as p1ReadStore #LightBlue
+database "AVCNS \nDataStore" as dataStore
+participant "p1Create\nNotificationContent" as p1CreateNC #LightBlue
+
+' EIGENE FUNKTION, GGF WIRD HIER EINFACH NUR DAS AvcnResultCC durchgeschickt ohne weitere Formattierung
+participant "p1Create\nNotification" as p1PrepNotification #LightBlue
+
+participant "p1Transmitting\nKafka" as p1Trans #LightGreen
+
+'Es kann das gefilterte rawCC gespeichert werden
+participant "p1StoringRawCc\n" as p1Store #LightBlue
+participant "p1MaintainStore\n" as p1MaintainStore #LightBlue
+
+
+note right embed #LightBlue
+  Automatically starts
+  p1StreamNotification
+end note
+embed -> p1Stream
+activate p1Stream #LightBlue
+
+' Initial steps to get everything stared
+p1Stream -> p1LoadParams
+activate p1LoadParams #LightGreen
+
+  note over p1LoadParams, p1InitKafka #LightGreen
+    same steps as in DPMDP:
+    loadParams, resolveEsAddress, initKafka
+  end note
+
+p1Stream <-- p1LoadParams
+deactivate p1LoadParams
+
+  ' Maintain DB
+  p1Stream -> p1MaintainStore
+  activate p1MaintainStore #LightBlue
+
+    loop endless
+      note over p1MaintainStore #LightBlue
+        Remove expired records.
+      end note
+    end loop
+
+  loop endless
+
+    ' Get list of updated devices
+    p1Stream -> p1ListUpdatedCcs
+    activate p1ListUpdatedCcs #LightGreen
+
+      note over p1ListUpdatedCcs #LightGreen
+        List updated mountNames
+      end note
+  
+    p1Stream <-- p1ListUpdatedCcs: { [updatedMountNames] }
+    deactivate p1ListUpdatedCcs
+
+
+    ' Process devices
+    group partially parallel execution of all updatedMountNames
+
+      ' ProcessDevice
+      p1Stream -> p1ProcessDev
+      activate p1ProcessDev #LightBlue
+
+        ' Load RawCC -----------------------------------------------------------------------
+        p1ProcessDev -> p1LoadRawNP: {mountName}
+        activate p1LoadRawNP #LightBlue
+
+          note over p1LoadRawNP, p1ReduceData #LightCoral
+            use new function instead of
+            pxLoadRawCc, because it also does filtering
+            of PM records (also manages offset),
+            which is irrelevant to other apps.
+          end note
+
+          note right p1LoadRawNP #LightBlue
+            Loads raw data to rawCc
+          end note
+          p1LoadRawNP -> mwdi: { mountName }
+          p1LoadRawNP <-- mwdi: { CC }
+
+          ' Apply fieldsFilter
+          p1LoadRawNP -> p1ReduceData
+          activate p1ReduceData #LightGreen
+
+            note over p1ReduceData #LightGreen
+              Reduces structure of rawCc
+            end note
+
+          p1LoadRawNP <-- p1ReduceData
+          deactivate p1ReduceData
+
+        p1ProcessDev <-- p1LoadRawNP: { rawCc }
+        deactivate p1LoadRawNP
+
+        note right p1ProcessDev #LightCoral
+          Man hätte schon in p1LoadRawCcNonPm aus dem DataStore
+          das letzte rawCC auslesen können und dann falls sich
+          nichts geändert hat, abbrechen.
+
+          ABER: wenn man das hier nicht macht, kann man die
+          Function problemlos auch in anderen Apps genauso wieder
+          einsetzen. Und dann in der jeweiligen App erfolgt dann
+          eine etwaige Filterung im nachgelagerten Verarbeitungsschritt.
+        end note
+
+        ' Create result (notificationContent) -------------------------------------------------
+        p1ProcessDev -> p1CreateResult: { mountName, rawCc }
+        activate p1CreateResult #LightBlue
+
+          ' copy rawCc to resultCc
+          note right p1CreateResult #LightBlue
+            Copies rawCc to resultCc
+          end note
+
+          ' read last seen rawCc
+          p1CreateResult -> p1ReadStore #LightBlue
+          activate p1ReadStore #LightBlue
+
+            p1ReadStore -> dataStore: { mountName }
+
+            note over p1ReadStore #LightBlue
+              Read last stored rawCc
+            end note
+
+            p1ReadStore <-- dataStore: { lastRawCc }
+
+          p1CreateResult <-- p1ReadStore: { lastRawCc }
+          deactivate p1ReadStore #LightBlue
+
+          ' compare both, only keep changes
+          note right p1CreateResult #LightBlue
+            Compare resultCc with
+            last rawCc, only keep changed parts
+          end note
+
+          ' IF no change: break
+          note over p1CreateResult #LightBlue
+            IF no changes:
+              break
+          end note
+          p1ProcessDev <-- p1CreateResult: "skip"
+
+          ' ELSE: transform changes to notificationContent
+          note right p1CreateResult
+            ELSE
+          end note
+
+          p1CreateResult -> p1CreateNC: { resultCc }
+          activate p1CreateNC #LightBlue
+
+            note over p1CreateNC #LightBlue
+              Create new simplified object
+              (=notificationContent)
+              from resultCc
+            end note
+
+          p1CreateResult <-- p1CreateNC: { notificationContent }
+          deactivate p1CreateNC
+
+        p1ProcessDev <-- p1CreateResult
+        deactivate p1CreateResult
+
+        ' Create notification
+        note over p1ProcessDev #LightBlue
+          IF no notificationContent created:
+            break
+        end note
+        p1Stream <-- p1ProcessDev: "skip"
+
+        p1ProcessDev -> p1PrepNotification: { mountName, notificationContent }
+        activate p1PrepNotification #LightBlue
+
+          note over p1PrepNotification #LightBlue
+            Create the notification according
+            to target format
+          end note
+          note over p1PrepNotification
+            Format kann als parameter hinterlegt werden (zB AVCN),
+            dann kann die Funktion auch für andere Notification-
+            Types verwendet werden.
+            Am Anfang kann die Funktion aber nur AVCN.
+          end note
+
+        p1ProcessDev <-- p1PrepNotification: { notification }
+        deactivate p1PrepNotification
+
+        ' Transmit notification
+        p1ProcessDev -> p1Trans: { notification }
+        activate p1Trans #LightGreen
+
+          note over p1Trans #LightGreen
+            Transmit object
+            to KafkaProducerService
+          end note
+
+        p1ProcessDev <-- p1Trans
+        deactivate p1Trans
+
+        ' Store rawCc
+        p1ProcessDev -> p1Store: { mountName, rawCc }
+        activate p1Store #LightBlue
+
+          note over p1Store #LightBlue
+            Write new rawCc to
+            storage
+          end note
+          p1Store -> dataStore: { mountName, rawCc }
+          p1Store <-- dataStore
+
+
+          note over p1Store #LightCoral
+            ggf. könnte man eine generischere Funktion machen.
+            Man hat als key den mountName und als value das Objekt.
+            Hier das rawCC.
+          end note
+
+        p1ProcessDev <-- p1Store
+        deactivate p1Store
+      
+      p1Stream <-- p1ProcessDev
+      deactivate p1ProcessDev
+
+    end group
+
+  end loop
+
+@enduml

@@ -1,0 +1,6 @@
+server/node_modules/
+logs/
+coverage/
+__pycache__/
+.pytest_cache/
+.vscode
